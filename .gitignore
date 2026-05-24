@@ -1,0 +1,22 @@
+# Stale copy
+k4/
+
+# Runtime data
+*.db
+*.db-shm
+*.db-wal
+backups/
+exports/
+
+# Build artifacts
+dist/
+build/
+Release/
+*.spec
+__pycache__/
+*.pyc
+.venv/
+
+# Exports
+*.xlsx
+!Ofislər.xlsx
