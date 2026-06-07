@@ -45,6 +45,12 @@ if (-not $pyCmd) {
 
 Write-Host "Using Python: $pyCmd"
 
+$workbook = Get-ChildItem -Path . -Filter "Ofisl*.xlsx" -File | Select-Object -First 1
+if (-not $workbook) {
+    throw "Excel template not found: Ofisl*.xlsx"
+}
+Write-Host "Using Excel template: $($workbook.Name)"
+
 if (Test-Path ".venv") {
     Remove-Item ".venv" -Recurse -Force
 }
@@ -59,7 +65,7 @@ $python = Join-Path $PWD ".venv\Scripts\python.exe"
     --onefile `
     --windowed `
     --name EOffice `
-    --add-data "Ofislər.xlsx;." `
+    --add-data "$($workbook.FullName);." `
     --collect-all PySide6 `
     main.py
 

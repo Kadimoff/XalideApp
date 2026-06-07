@@ -13,6 +13,7 @@ from .database import (
     add_ledger_entry,
     create_party,
     find_or_create_party,
+    recompute_all_ledger_entries,
     recompute_balances,
     transaction,
 )
@@ -137,19 +138,22 @@ def _source_hash(sheet: str, row: int, values: dict[int, str]) -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
+def _company_source_hash(company_id: int, sheet: str, row: int, values: dict[int, str]) -> str:
+    source_hash = _source_hash(sheet, row, values)
+    return source_hash if company_id == 1 else f"c{company_id}:{source_hash}"
+
+
 def _template_for_sheet(sheet: str) -> str:
-    if sheet == "Prometal":
-        return "purchase_serial"
-    if sheet == "Elman":
+    if sheet in {"Elman", "Prometal"}:
         return "purchase"
     if sheet == "Cavid Ofis":
         return "mixed"
     if sheet == "Afiq Taleh":
-        return "afiq_sale"
+        return "sale"
     return "sale"
 
 
-def _import_total(con, rows) -> int:
+def _import_total(con, rows, company_id: int) -> int:
     count = 0
     for row_number, values in rows:
         if row_number < 4:
@@ -160,12 +164,12 @@ def _import_total(con, rows) -> int:
             continue
         old_debt = _num(values.get(5))
         note = _clean(values.get(11))
-        create_party(con, name=name, template_key="sale", code=code, old_debt=old_debt, note=note)
+        create_party(con, name=name, template_key="sale", code=code, old_debt=old_debt, note=note, company_id=company_id)
         count += 1
     return count
 
 
-def _import_daily(con, rows) -> None:
+def _import_daily(con, rows, company_id: int) -> None:
     now = datetime.now().isoformat(timespec="seconds")
     report_date = datetime.now().date().isoformat()
     for row_number, values in rows:
@@ -175,16 +179,30 @@ def _import_daily(con, rows) -> None:
         name = _clean(values.get(3))
         if not code or not name:
             continue
-        party_id = find_or_create_party(con, name=name, template_key="sale", code=code)
+        party_id = find_or_create_party(con, name=name, template_key="sale", code=code, company_id=company_id)
+        # Excel-də D sütunu adətən VLOOKUP formula-sıdır (TOTAL vərəqindən ofis borcu).
+        # Formula nəticəsi boş/cached deyilsə, eyni məntiqi tətbiqdə ledger cəmlərindən çıxarırıq.
         office_debt = _num(values.get(4))
+        if 4 not in values:
+            debt_row = con.execute(
+                """
+                SELECT COALESCE(SUM(amount_out), 0) - COALESCE(SUM(amount_in), 0) AS debt
+                FROM ledger_entries
+                WHERE party_id=?
+                  AND company_id=(SELECT company_id FROM parties WHERE id=?)
+                """,
+                (party_id, party_id),
+            ).fetchone()
+            office_debt = float(debt_row["debt"] or 0)
         region_debt = _num(values.get(5))
         payment = _num(values.get(6))
         balance = office_debt + region_debt - payment
         con.execute(
             """
-            INSERT INTO daily_reports(party_id, report_date, office_debt, region_debt, payment, balance, balance_note, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO daily_reports(company_id, party_id, report_date, office_debt, region_debt, payment, balance, balance_note, updated_at)
+            VALUES ((SELECT company_id FROM parties WHERE id=?), ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(party_id, report_date) DO UPDATE SET
+                company_id=excluded.company_id,
                 office_debt=excluded.office_debt,
                 region_debt=excluded.region_debt,
                 payment=excluded.payment,
@@ -192,11 +210,11 @@ def _import_daily(con, rows) -> None:
                 balance_note=excluded.balance_note,
                 updated_at=excluded.updated_at
             """,
-            (party_id, report_date, office_debt, region_debt, payment, balance, _clean(values.get(8)), now),
+            (party_id, party_id, report_date, office_debt, region_debt, payment, balance, _clean(values.get(8)), now),
         )
 
 
-def _import_purchase_sheet(con, sheet: str, rows) -> int:
+def _import_purchase_sheet(con, sheet: str, rows, company_id: int) -> int:
     count = 0
     last_date: str | None = None
     template = _template_for_sheet(sheet)
@@ -209,7 +227,7 @@ def _import_purchase_sheet(con, sheet: str, rows) -> int:
         customer = _clean(values.get(11))
         if not customer:
             customer = sheet
-        party_id = find_or_create_party(con, customer, template_key=template)
+        party_id = find_or_create_party(con, customer, template_key=template, company_id=company_id)
         width = _num(values.get(3)) or None
         length = _num(values.get(4)) or None
         quantity = _num(values.get(5)) or None
@@ -219,8 +237,14 @@ def _import_purchase_sheet(con, sheet: str, rows) -> int:
         price = _num(values.get(7)) or None
         amount_in = _num(values.get(8))
         amount_out = _num(values.get(9))
-        if amount_in == 0 and area and price:
-            amount_in = area * price
+        if area and price:
+            computed = area * price
+            if amount_in == 0 and amount_out > 0:
+                amount_out = computed
+            elif amount_out == 0 and amount_in > 0:
+                amount_in = computed
+            elif amount_in == 0 and amount_out == 0:
+                amount_in = computed
         ok = add_ledger_entry(
             con,
             party_id=party_id,
@@ -237,17 +261,18 @@ def _import_purchase_sheet(con, sheet: str, rows) -> int:
             serial_no=_clean(values.get(12)),
             source_sheet=sheet,
             source_row=row_number,
-            source_hash=_source_hash(sheet, row_number, values),
+            source_hash=_company_source_hash(company_id, sheet, row_number, values),
+            company_id=company_id,
         )
         count += int(ok)
     return count
 
 
-def _import_sale_sheet(con, sheet: str, rows) -> int:
+def _import_sale_sheet(con, sheet: str, rows, company_id: int) -> int:
     count = 0
     last_date: str | None = None
     template = _template_for_sheet(sheet)
-    party_id = find_or_create_party(con, sheet, template_key=template)
+    party_id = find_or_create_party(con, sheet, template_key=template, company_id=company_id)
     con.execute(
         "UPDATE parties SET template_key=?, kind=? WHERE id=?",
         (template, TEMPLATES[template].kind, party_id),
@@ -285,13 +310,14 @@ def _import_sale_sheet(con, sheet: str, rows) -> int:
             note=_clean(values.get(8)),
             source_sheet=sheet,
             source_row=row_number,
-            source_hash=_source_hash(sheet, row_number, values),
+            source_hash=_company_source_hash(company_id, sheet, row_number, values),
+            company_id=company_id,
         )
         count += int(ok)
     return count
 
 
-def import_workbook(con, path: Path) -> ImportResult:
+def import_workbook(con, path: Path, company_id: int = 1) -> ImportResult:
     archive, shared_strings, sheets = _load_workbook(path)
     rows_imported = 0
     parties_before = con.execute("SELECT COUNT(*) AS c FROM parties").fetchone()["c"]
@@ -299,29 +325,33 @@ def import_workbook(con, path: Path) -> ImportResult:
     try:
         with transaction(con):
             if "TOTAL" in sheets:
-                _import_total(con, _rows(archive, sheets["TOTAL"], shared_strings))
+                _import_total(con, _rows(archive, sheets["TOTAL"], shared_strings), company_id)
             for sheet in ("Elman", "Prometal"):
                 if sheet in sheets:
-                    rows_imported += _import_purchase_sheet(con, sheet, _rows(archive, sheets[sheet], shared_strings))
+                    rows_imported += _import_purchase_sheet(con, sheet, _rows(archive, sheets[sheet], shared_strings), company_id)
             for sheet in ("Afiq Taleh", "Cavid Ofis"):
                 if sheet in sheets:
-                    rows_imported += _import_sale_sheet(con, sheet, _rows(archive, sheets[sheet], shared_strings))
+                    rows_imported += _import_sale_sheet(con, sheet, _rows(archive, sheets[sheet], shared_strings), company_id)
             if "Günlük hesabat əsas" in sheets:
-                _import_daily(con, _rows(archive, sheets["Günlük hesabat əsas"], shared_strings))
+                _import_daily(con, _rows(archive, sheets["Günlük hesabat əsas"], shared_strings), company_id)
             for ref, note in _comments(archive):
+                source_cell = ref if company_id == 1 else f"c{company_id}:{ref}"
                 cur = con.execute(
                     """
-                    INSERT OR IGNORE INTO history_notes(note, source_cell, created_at)
-                    VALUES (?, ?, ?)
+                    INSERT OR IGNORE INTO history_notes(company_id, note, source_cell, created_at)
+                    VALUES (?, ?, ?, ?)
                     """,
-                    (note, ref, datetime.now().isoformat(timespec="seconds")),
+                    (company_id, note, source_cell, datetime.now().isoformat(timespec="seconds")),
                 )
                 notes_imported += cur.rowcount
             con.execute(
                 "INSERT INTO import_batches(file_name, imported_at, status, rows_imported) VALUES (?, ?, ?, ?)",
                 (path.name, datetime.now().isoformat(timespec="seconds"), "success", rows_imported),
             )
-        recompute_balances(con)
+        recompute_all_ledger_entries(con)
+        # Əsas balans/daily yenidən hesablamaları transaction-dan kənarda edilir;
+        # UI import worker connection-u dərhal bağladığı üçün bu mərhələni də persist et.
+        con.commit()
     finally:
         archive.close()
     parties_after = con.execute("SELECT COUNT(*) AS c FROM parties").fetchone()["c"]
